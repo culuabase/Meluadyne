@@ -1,4 +1,4 @@
-name: Build Meluadyne (Windows)
+name: Build Meluadyne ARA (Windows)
 on:
   push:
   workflow_dispatch:
@@ -15,14 +15,10 @@ jobs:
       - name: Configure
         shell: pwsh
         run: cmake -S "$env:SRC" -B build -A x64
-      - name: Build
+      - name: Build (chỉ in lỗi nếu có)
         shell: pwsh
-        run: cmake --build build --config Release --parallel
+        run: cmake --build build --config Release --target MeluadyneARA_VST3 --parallel -- /nologo /clp:ErrorsOnly
       - uses: actions/upload-artifact@v4
         with:
           name: MeluadyneARA-VST3
           path: build/MeluadyneARA_artefacts/Release/VST3
-      - uses: actions/upload-artifact@v4
-        with:
-          name: Meluadyne-VST3
-          path: build/Meluadyne_artefacts/Release/VST3

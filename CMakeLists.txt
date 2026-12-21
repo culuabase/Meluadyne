@@ -47,8 +47,8 @@ juce_add_plugin(MeluadyneARA
     IS_SYNTH FALSE
     NEEDS_MIDI_INPUT FALSE
     IS_ARA_EFFECT TRUE
-    ARA_FACTORY_ID "\"com.personal.meluadyne.ara.factory.v5\""
-    ARA_DOCUMENT_ARCHIVE_ID "\"com.personal.meluadyne.ara.archive.v5\""
+    ARA_FACTORY_ID "\"com.personal.meluadyne.ara.factory.v6\""
+    ARA_DOCUMENT_ARCHIVE_ID "\"com.personal.meluadyne.ara.archive.v6\""
     COPY_PLUGIN_AFTER_BUILD FALSE)
 
 target_sources(MeluadyneARA PRIVATE Source/ara/AraPlugin.cpp)
@@ -57,3 +57,8 @@ target_compile_definitions(MeluadyneARA PUBLIC
 target_link_libraries(MeluadyneARA
     PRIVATE juce::juce_audio_utils
     PUBLIC  juce::juce_recommended_config_flags juce::juce_recommended_warning_flags)
+
+# MSVC: đọc mã nguồn UTF-8 (chuỗi tiếng Việt trong giao diện)
+foreach(tgt Meluadyne MeluadyneARA)
+    target_compile_options(${tgt} PRIVATE $<$<CXX_COMPILER_ID:MSVC>:/utf-8>)
+endforeach()

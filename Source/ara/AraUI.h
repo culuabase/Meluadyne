@@ -18,13 +18,13 @@ namespace pl
     const juce::Colour accent    { 0xff7c8cff };
 }
 
-enum class Tool { Pitch, Vibrato, Drift, Formant, Split, Hand };
+enum class Tool { Pitch, Vibrato, Drift, Formant, Time, Split, Hand };
 
-// Piano-roll: note dạng khối trên lưới nốt, dạng sóng trong khối, công cụ Pitch / Vibrato / Drift / Formant / Cắt-Gộp / Tay.
+// Piano-roll: note dạng khối trên lưới nốt, dạng sóng trong khối, công cụ Pitch / Vibrato / Drift / Formant / Timing / Cắt-Gộp / Tay.
 class RollView final : public juce::Component, private juce::Timer, private juce::ARAEditorView::Listener
 {
 public:
-    RollView (juce::ARAEditorView& v, PlayheadInfo* ph) : view (v), playheadInfo (ph)
+    RollView (juce::ARAEditorView& v, PlayheadInfo* ph, ScaleSettings* sc) : view (v), playheadInfo (ph), scaleSettings (sc)
     {
         view.addListener (this); startTimerHz (30); setWantsKeyboardFocus (true);
     }
@@ -49,7 +49,7 @@ public:
         if (! m) return "Chưa chọn clip";
         auto s = m->state->snapshot();
         if (! s.analysis) return s.original ? "Đang phân tích..." : "Đang đọc audio từ Cubase...";
-        int edited = 0; for (size_t i = 0; i < s.offsets.size(); ++i) edited += std::abs (s.offsets[i]) > 1e-3f || std::abs (s.vibs[i] - 1.0f) > 1e-3f || std::abs (s.drifts[i] - 1.0f) > 1e-3f || std::abs (s.formants[i]) > 1e-3f;
+        int edited = 0; for (size_t i = 0; i < s.offsets.size(); ++i) edited += std::abs (s.offsets[i]) > 1e-3f || std::abs (s.vibs[i] - 1.0f) > 1e-3f || std::abs (s.drifts[i] - 1.0f) > 1e-3f || std::abs (s.formants[i]) > 1e-3f || std::abs (s.shifts[i]) > 1e-4f;
         juce::String t = juce::String ((int) s.analysis->notes.size()) + " note, " + juce::String (edited) + " đã sửa";
         if (selected.size() == 1)
         {
@@ -62,6 +62,7 @@ public:
             }
         }
         else if (selected.size() > 1) t += "  |  chọn " + juce::String ((int) selected.size()) + " note";
+        if (! currentScale().isChromatic()) t += "  |  " + juce::String (Scale::keyName (currentScale().key)) + " " + Scale::types()[(size_t) currentScale().type].name;
         if (m->state->renderRunning.load()) t += "  — đang render...";
         return t;
     }
@@ -74,7 +75,7 @@ public:
         g.fillAll (pl::bg);
         auto* mod = currentMod();
         if (! mod) { msg (g, "Chọn một clip audio trong Cubase (Audio Extension > Meluadyne ARA)"); return; }
-        auto snap = mod->state->snapshot();
+        auto snap = takeSnap (*mod);
         if (! snap.analysis) { msg (g, statusText()); return; }
         const auto& an = *snap.analysis;
         if (an.notes.empty()) { msg (g, "Không tìm thấy note nào (clip không có giọng/nhạc đơn âm?)"); return; }
@@ -86,6 +87,8 @@ public:
         auto yOf = [&] (float midi) { return (float) area.getY() + (visTop - midi) * rowPx; };
         const int mLo = (int) std::floor (visTop - (float) area.getHeight() / rowPx - 0.5f), mHi = (int) std::ceil (visTop + 0.5f);
 
+        const Scale sc = currentScale();
+
         // hàng nốt + phím đàn (cắt theo vùng cuộn)
         {
         juce::Graphics::ScopedSaveState rowsState (g);
@@ -94,7 +97,9 @@ public:
         {
             const bool black = juce::String ("010100101010")[((m % 12) + 12) % 12] == '1';
             auto row = juce::Rectangle<float> ((float) area.getX(), yOfRow (m), (float) area.getWidth(), rowH);
-            g.setColour (black ? pl::rowBlack : pl::rowWhite); g.fillRect (row);
+            const bool inScale = sc.contains (m);
+            g.setColour (sc.isChromatic() ? (black ? pl::rowBlack : pl::rowWhite) : (inScale ? juce::Colour (0xff1e2532) : juce::Colour (0xff0d0f14)));
+            g.fillRect (row);
             g.setColour (m % 12 == 0 ? pl::cLine : pl::gridLine); g.drawHorizontalLine ((int) row.getBottom(), row.getX(), row.getRight());
             auto k = juce::Rectangle<float> ((float) area.getX() - keyW, row.getY(), (float) keyW, rowH);
             g.setColour (black ? juce::Colour (0xff0b0d11) : juce::Colour (0xffd9dde6)); g.fillRect (k.reduced (0, 0.5f));
@@ -167,7 +172,7 @@ public:
             {
                 const float dev = an.frames[(size_t) f].midi - n.medianMidi, ds = slowDev[(size_t) (f - n.startFrame)];
                 const float midi = n.medianMidi + off + drift * ds + vib * (dev - ds);
-                const float x = xOf (area, an.frames[(size_t) f].timeSec), y = yOf (midi);
+                const float x = xOf (area, (float) warpCache.toDst (an.frames[(size_t) f].timeSec)), y = yOf (midi);
                 if (! b) { p.startNewSubPath (x, y); b = true; } else p.lineTo (x, y);
             }
             g.setColour (juce::Colours::white.withAlpha (0.95f)); g.strokePath (p, juce::PathStrokeType (1.3f));
@@ -194,13 +199,24 @@ public:
         }
 
         // hướng dẫn công cụ Cắt/Gộp
+        if (tool == Tool::Time && hoverPos.x >= 0)
+        {
+            const int bnd = boundaryAt (an, snap.offsets, hoverPos);
+            if (bnd >= 0)
+            {
+                const auto& A = an.notes[(size_t) bnd]; const auto& B = an.notes[(size_t) bnd + 1];
+                const float x0 = xOf (area, (float) warpCache.toDst (A.endSec)), x1 = xOf (area, (float) warpCache.toDst (B.startSec));
+                g.setColour (pl::accent.withAlpha (0.35f)); g.fillRect (juce::Rectangle<float> (x0 - 4, (float) area.getY(), std::max (8.0f, x1 - x0 + 8), (float) area.getHeight()));
+                g.setColour (pl::accent); g.setFont (juce::FontOptions (11.0f)); g.drawText (juce::String::fromUTF8 ("\xe2\x86\x94 Timing"), (int) x0 - 4, area.getY() + 2, 70, 12, juce::Justification::left);
+            }
+        }
         if (tool == Tool::Split && hoverPos.x >= 0)
         {
             const int bnd = boundaryAt (an, snap.offsets, hoverPos);
             if (bnd >= 0)
             {
                 const auto& A = an.notes[(size_t) bnd]; const auto& B = an.notes[(size_t) bnd + 1];
-                const float x0 = xOf (area, A.endSec), x1 = xOf (area, B.startSec);
+                const float x0 = xOf (area, (float) warpCache.toDst (A.endSec)), x1 = xOf (area, (float) warpCache.toDst (B.startSec));
                 g.setColour (pl::blobOff.withAlpha (0.35f)); g.fillRect (juce::Rectangle<float> (x0 - 4, (float) area.getY(), std::max (8.0f, x1 - x0 + 8), (float) area.getHeight()));
                 g.setColour (pl::blobOff); g.setFont (juce::FontOptions (11.0f)); g.drawText ("Gộp", (int) x0 - 4, area.getY() + 2, 40, 12, juce::Justification::left);
             }
@@ -232,9 +248,15 @@ public:
             return;
         }
         auto* mod = currentMod(); if (! mod) return;
-        auto snap = mod->state->snapshot(); if (! snap.analysis) return;
+        auto snap = takeSnap (*mod); if (! snap.analysis) return;
         const int hit = hitNote (*snap.analysis, snap.offsets, e.getPosition());
         pushed = false;
+        if (tool == Tool::Time)
+        {
+            const int bnd = boundaryAt (*snap.analysis, snap.offsets, e.getPosition());
+            if (bnd >= 0) { mode = Mode::Time; timeIdx = bnd; startShift = snap.shifts[(size_t) bnd]; dragStartX = e.x; }
+            repaint(); return;
+        }
         if (tool == Tool::Split)
         {
             const auto area = rollArea();
@@ -246,7 +268,7 @@ public:
                 changed = mod->state->mergeAt (0.5 * ((double) A.endSec + (double) B.startSec));
             }
             else if (hit >= 0)
-                changed = mod->state->splitAt ((double) scrollSec + (double) (e.x - area.getX()) / (double) pxPerSec);
+                changed = mod->state->splitAt (warpCache.toSrc ((double) scrollSec + (double) (e.x - area.getX()) / (double) pxPerSec));
             if (changed) { selected.clear(); mod->commitEdit(); }
             repaint(); return;
         }
@@ -277,7 +299,7 @@ public:
             return;
         }
         auto* mod = currentMod(); if (! mod) return;
-        auto snap = mod->state->snapshot(); if (! snap.analysis) return;
+        auto snap = takeSnap (*mod); if (! snap.analysis) return;
         const float rowH = rowPx;
 
         if (mode == Mode::Marquee)
@@ -289,6 +311,15 @@ public:
                 if (blobRect (snap.analysis->notes[i], snap.offsets[i], area, rowH).toNearestInt().intersects (marquee)) selected.insert ((int) i);
             repaint(); return;
         }
+        if (mode == Mode::Time && timeIdx >= 0)
+        {
+            float lo, hi;
+            TimeWarp::shiftRange (snap.analysis->notes, snap.analysis->frames, snap.shifts, (size_t) timeIdx, lo, hi);
+            const float ns = juce::jlimit (lo, hi, startShift + (float) (e.x - dragStartX) / pxPerSec);
+            if (! pushed) { mod->state->pushUndo(); pushed = true; }
+            mod->state->setShift ((size_t) timeIdx, ns);
+            repaint(); return;
+        }
         if (mode != Mode::Move || selected.empty()) return;
         if (! pushed) { mod->state->pushUndo(); pushed = true; }
 
@@ -298,7 +329,7 @@ public:
             const float med = snap.analysis->notes[(size_t) anchor].medianMidi;
             float d = delta;
             if (! e.mods.isAltDown())   // mặc định: note được kéo vào đúng nốt bán cung
-                d = std::round (med + startOff[(size_t) anchor] + delta) - (med + startOff[(size_t) anchor]);
+                d = (float) currentScale().snap (med + startOff[(size_t) anchor] + delta) - (med + startOff[(size_t) anchor]);
             for (int i : selected) mod->state->setNote ((size_t) i, startOff[(size_t) i] + d, startVib[(size_t) i], startDrift[(size_t) i], startFormant[(size_t) i]);
         }
         else if (tool == Tool::Vibrato)
@@ -319,20 +350,26 @@ public:
         repaint();
     }
 
-    void mouseMove (const juce::MouseEvent& e) override { hoverPos = e.getPosition(); if (tool == Tool::Split) repaint(); }
-    void mouseExit (const juce::MouseEvent&) override  { hoverPos = { -1, -1 }; if (tool == Tool::Split) repaint(); }
+    void mouseMove (const juce::MouseEvent& e) override { hoverPos = e.getPosition(); if (tool == Tool::Split || tool == Tool::Time) repaint(); }
+    void mouseExit (const juce::MouseEvent&) override  { hoverPos = { -1, -1 }; if (tool == Tool::Split || tool == Tool::Time) repaint(); }
 
     void mouseUp (const juce::MouseEvent&) override
     {
         if (panning) { panning = false; updateCursor(); return; }
-        if (mode == Mode::Move && pushed) if (auto* mod = currentMod()) mod->commitEdit();
+        if ((mode == Mode::Move || mode == Mode::Time) && pushed) if (auto* mod = currentMod()) mod->commitEdit();
         mode = Mode::None; pushed = false; marquee = {}; repaint();
     }
 
     void mouseDoubleClick (const juce::MouseEvent& e) override
     {
         auto* mod = currentMod(); if (! mod) return;
-        auto snap = mod->state->snapshot(); if (! snap.analysis) return;
+        auto snap = takeSnap (*mod); if (! snap.analysis) return;
+        if (tool == Tool::Time)
+        {
+            const int bnd = boundaryAt (*snap.analysis, snap.offsets, e.getPosition());
+            if (bnd >= 0 && std::abs (snap.shifts[(size_t) bnd]) > 1e-4f) { mod->state->pushUndo(); mod->state->setShift ((size_t) bnd, 0.0f); mod->commitEdit(); }
+            repaint(); return;
+        }
         const int i = hitNote (*snap.analysis, snap.offsets, e.getPosition());
         if (i >= 0) { selected = { i }; correct (1.0f, true); }
     }
@@ -365,6 +402,8 @@ public:
     {
         const auto m = k.getModifiers();
         const int c = k.getKeyCode();
+        if (c == juce::KeyPress::upKey || c == juce::KeyPress::downKey)
+        { moveSelected (c == juce::KeyPress::upKey ? 1 : -1, m.isShiftDown()); return true; }
         if (m.isCommandDown() && (c == 'Z' || c == 'z')) { m.isShiftDown() ? redo() : undo(); return true; }
         if (m.isCommandDown() && (c == 'Y' || c == 'y')) { redo(); return true; }
         if (m.isCommandDown() && (c == 'A' || c == 'a')) { selectAll(); return true; }
@@ -373,6 +412,7 @@ public:
         if (c == 'V' || c == 'v') { setTool (Tool::Vibrato); return true; }
         if (c == 'D' || c == 'd') { setTool (Tool::Drift); return true; }
         if (c == 'F' || c == 'f') { setTool (Tool::Formant); return true; }
+        if (c == 'T' || c == 't') { setTool (Tool::Time); return true; }
         if (c == 'X' || c == 'x') { setTool (Tool::Split); return true; }
         if (c == 'H' || c == 'h') { setTool (Tool::Hand); return true; }
         if (c == 'S' || c == 's') { correctSelected (1.0f); return true; }
@@ -380,7 +420,7 @@ public:
     }
 
 private:
-    enum class Mode { None, Move, Marquee };
+    enum class Mode { None, Move, Marquee, Time };
     static constexpr int keyW = 48, rulerH = 22;
 
     juce::Rectangle<int> rollArea() const { return getLocalBounds().reduced (4).withTrimmedLeft (keyW).withTrimmedTop (rulerH); }
@@ -398,7 +438,7 @@ private:
     juce::Rectangle<float> blobRect (const Note& n, float off, juce::Rectangle<int> area, float rowH) const
     {
         const int row = (int) std::lround (n.medianMidi + off);
-        const float x0 = xOf (area, n.startSec), x1 = xOf (area, n.endSec);
+        const float x0 = xOf (area, (float) warpCache.toDst (n.startSec)), x1 = xOf (area, (float) warpCache.toDst (n.endSec));
         juce::ignoreUnused (rowH);
         return juce::Rectangle<float> (x0, rowTopY (row), std::max (4.0f, x1 - x0), rowPx).reduced (0.0f, 1.5f);
     }
@@ -482,6 +522,13 @@ private:
     }
 
     // Trả về i nếu con trỏ nằm ở ranh giới giữa note i và i+1 (hai note liền nhau), ngược lại -1
+    EditState::Snapshot takeSnap (MeluadyneAudioModification& m)
+    {
+        auto sn = m.state->snapshot();
+        warpCache = sn.analysis ? TimeWarp::build (sn.analysis->notes, sn.analysis->frames, sn.shifts) : TimeWarp();
+        return sn;
+    }
+
     int boundaryAt (const Analysis& an, const std::vector<float>& offs, juce::Point<int> p) const
     {
         const auto area = rollArea();
@@ -489,7 +536,7 @@ private:
         for (size_t i = 0; i + 1 < an.notes.size(); ++i)
         {
             if (! NoteSegmenter::contiguous (an.frames, an.notes[i], an.notes[i + 1])) continue;
-            const float x0 = xOf (area, an.notes[i].endSec) - 5.0f, x1 = xOf (area, an.notes[i + 1].startSec) + 5.0f;
+            const float x0 = xOf (area, (float) warpCache.toDst (an.notes[i].endSec)) - 5.0f, x1 = xOf (area, (float) warpCache.toDst (an.notes[i + 1].startSec)) + 5.0f;
             if ((float) p.x < x0 || (float) p.x > x1) continue;
             const auto ra = blobRect (an.notes[i], offs[i], area, rowH), rb = blobRect (an.notes[i + 1], offs[i + 1], area, rowH);
             const float top = std::min (ra.getY(), rb.getY()) - rowH, bot = std::max (ra.getBottom(), rb.getBottom()) + rowH;
@@ -533,6 +580,25 @@ private:
     void panBy (int dx, int dy) { scrollSec -= (float) dx / pxPerSec; visTop += (float) dy / rowPx; clampView(); repaint(); }
     void updateCursor() { setMouseCursor (tool == Tool::Hand ? juce::MouseCursor::PointingHandCursor : juce::MouseCursor::NormalCursor); }
 
+    // Mũi tên lên/xuống: dời các note đã chọn một nốt trong thang (hoặc một nửa cung); Shift = một quãng tám
+    void moveSelected (int dir, bool octave)
+    {
+        auto* m = currentMod(); if (! m || selected.empty()) return;
+        auto s = m->state->snapshot(); if (! s.analysis) return;
+        const Scale sc = currentScale();
+        m->state->pushUndo();
+        for (int i : selected)
+        {
+            if (i < 0 || i >= (int) s.offsets.size()) continue;
+            const float med = s.analysis->notes[(size_t) i].medianMidi;
+            const int cur = (int) std::lround (med + s.offsets[(size_t) i]);
+            const int target = octave ? cur + 12 * dir : sc.step (cur, dir);
+            m->state->setNote ((size_t) i, (float) target - med, s.vibs[(size_t) i], s.drifts[(size_t) i], s.formants[(size_t) i]);
+        }
+        m->commitEdit();
+        repaint();
+    }
+
     void selectAll()
     {
         auto* m = currentMod(); if (! m) return;
@@ -552,7 +618,7 @@ private:
         {
             if (onlySelected && ! selected.count ((int) i)) continue;
             const float med = s.analysis->notes[i].medianMidi;
-            const float off = strength * (std::round (med) - med);
+            const float off = strength * ((float) currentScale().snap (med) - med);
             if (std::abs (off - s.offsets[i]) < 1e-4f) continue;
             if (! pushedHere) { m->state->pushUndo(); pushedHere = true; }
             m->state->setNote (i, off, s.vibs[i], s.drifts[i], s.formants[i]); changed = true;
@@ -570,9 +636,9 @@ private:
         for (size_t i = 0; i < s.analysis->notes.size(); ++i)
         {
             if (onlySelected && ! selected.count ((int) i)) continue;
-            if (std::abs (s.offsets[i]) < 1e-4f && std::abs (s.vibs[i] - 1.0f) < 1e-4f && std::abs (s.drifts[i] - 1.0f) < 1e-4f && std::abs (s.formants[i]) < 1e-4f) continue;
+            if (std::abs (s.offsets[i]) < 1e-4f && std::abs (s.vibs[i] - 1.0f) < 1e-4f && std::abs (s.drifts[i] - 1.0f) < 1e-4f && std::abs (s.formants[i]) < 1e-4f && std::abs (s.shifts[i]) < 1e-4f) continue;
             if (! pushedHere) { m->state->pushUndo(); pushedHere = true; }
-            m->state->setNote (i, 0.0f, 1.0f, 1.0f, 0.0f); changed = true;
+            m->state->setNote (i, 0.0f, 1.0f, 1.0f, 0.0f); m->state->setShift (i, 0.0f); changed = true;
         }
         if (changed) m->commitEdit();
         repaint();
@@ -580,6 +646,8 @@ private:
 
     juce::ARAEditorView& view;
     PlayheadInfo* playheadInfo;
+    ScaleSettings* scaleSettings;
+    Scale currentScale() const { return scaleSettings ? scaleSettings->get() : Scale(); }
     MeluadyneAudioModification* selectedMod = nullptr;
     MeluadyneAudioModification* lastMod = nullptr;
     int lastAnalysisId = -1;
@@ -589,6 +657,8 @@ private:
     Tool tool = Tool::Pitch;
     Mode mode = Mode::None;
     juce::Point<int> marqueeStart; juce::Rectangle<int> marquee;
+    TimeWarp warpCache;
+    int timeIdx = -1, dragStartX = 0; float startShift = 0;
     int seenRevision = -1, dragStartY = 0, anchor = -1;
     float visTop = 72.5f, rowPx = 14.0f;      // nốt MIDI ở mép trên khung nhìn và số pixel mỗi bán cung
     bool panning = false; juce::Point<int> panLast;

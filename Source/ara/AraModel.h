@@ -1,10 +1,11 @@
 #pragma once
 #include <juce_audio_utils/juce_audio_utils.h>
 #include "../core/Renderer.h"
+#include "../core/Scale.h"
 #include <atomic>
 #include <functional>
 
-struct SavedEdit { double start = 0; float off = 0, vib = 1, drift = 1, formant = 0; };
+struct SavedEdit { double start = 0; float off = 0, vib = 1, drift = 1, formant = 0, shift = 0; };
 
 // Toàn bộ chỉnh sửa của một clip, dùng để lưu/đọc trong project
 struct SavedState
@@ -13,6 +14,10 @@ struct SavedState
     std::vector<SavedEdit> edits;
     bool empty() const { return splits.empty() && merges.empty() && edits.empty(); }
 };
+
+// Thang âm đang chọn (UI ghi/đọc, lưu cùng trạng thái plugin)
+struct ScaleSettings { std::atomic<int> key { 0 }, type { 0 };
+                       Scale get() const { return Scale { key.load(), type.load() }; } };
 
 // Vị trí playhead của host (processor ghi, UI đọc)
 struct PlayheadInfo { std::atomic<double> timeSec { 0.0 }; std::atomic<bool> playing { false }; };
@@ -25,10 +30,10 @@ struct EditState
     std::shared_ptr<const Analysis> base;                 // kết quả phân tích tự động
     std::shared_ptr<const Analysis> analysis;             // base + tách/gộp thủ công (danh sách note đang dùng)
     std::vector<double> splits, merges;                   // thao tác tách/gộp note của người dùng (giây)
-    std::vector<float> offsets, vibs, drifts, formants;   // mỗi note: dịch (nửa cung), hệ số vibrato, hệ số trôi chậm (1 = gốc), dịch formant (nửa cung)
+    std::vector<float> offsets, vibs, drifts, formants, shifts; // mỗi note: dịch (nửa cung), hệ số vibrato, hệ số trôi chậm (1 = gốc), dịch formant (nửa cung)
     SavedState pending; bool hasPending = false;          // đọc từ archive, chờ phân tích xong
 
-    struct Params { std::vector<float> offsets, vibs, drifts, formants; std::vector<double> splits, merges; };
+    struct Params { std::vector<float> offsets, vibs, drifts, formants, shifts; std::vector<double> splits, merges; };
     std::vector<Params> past, future;                     // undo / redo
 
     std::atomic<int>  editRevision { 0 }, uiRevision { 0 };
@@ -44,12 +49,12 @@ struct EditState
     {
         std::shared_ptr<const Analysis> analysis;
         std::shared_ptr<const AudioData> original;
-        std::vector<float> offsets, vibs, drifts, formants;
+        std::vector<float> offsets, vibs, drifts, formants, shifts;
     };
     Snapshot snapshot()
     {
         const juce::SpinLock::ScopedLockType sl (lock);
-        return { analysis, original, offsets, vibs, drifts, formants };
+        return { analysis, original, offsets, vibs, drifts, formants, shifts };
     }
 
     // Đặt kết quả phân tích mới (xoá lịch sử undo, giữ các thao tác tách/gộp theo thời gian).
@@ -63,6 +68,7 @@ struct EditState
         vibs.assign (analysis->notes.size(), 1.0f);
         drifts.assign (analysis->notes.size(), 1.0f);
         formants.assign (analysis->notes.size(), 0.0f);
+        shifts.assign (analysis->notes.size(), 0.0f);
         past.clear(); future.clear();
         return hasPending;
     }
@@ -83,6 +89,7 @@ struct EditState
         vibs.assign (analysis->notes.size(), 1.0f);
         drifts.assign (analysis->notes.size(), 1.0f);
         formants.assign (analysis->notes.size(), 0.0f);
+        shifts.assign (analysis->notes.size(), 0.0f);
         for (auto& e : st.edits)
         {
             int best = -1; double bd = 0.05;
@@ -91,7 +98,7 @@ struct EditState
                 const double d = std::abs (analysis->notes[i].startSec - e.start);
                 if (d < bd) { bd = d; best = (int) i; }
             }
-            if (best >= 0) { offsets[(size_t) best] = e.off; vibs[(size_t) best] = e.vib; drifts[(size_t) best] = e.drift; formants[(size_t) best] = e.formant; }
+            if (best >= 0) { offsets[(size_t) best] = e.off; vibs[(size_t) best] = e.vib; drifts[(size_t) best] = e.drift; formants[(size_t) best] = e.formant; shifts[(size_t) best] = e.shift; }
         }
         hasPending = false; pending = {};
         return true;
@@ -103,8 +110,8 @@ struct EditState
         if (! base) return pending;
         SavedState r; r.splits = splits; r.merges = merges;
         for (size_t i = 0; i < offsets.size(); ++i)
-            if (std::abs (offsets[i]) > 1e-3f || std::abs (vibs[i] - 1.0f) > 1e-3f || std::abs (drifts[i] - 1.0f) > 1e-3f || std::abs (formants[i]) > 1e-3f)
-                r.edits.push_back ({ analysis->notes[i].startSec, offsets[i], vibs[i], drifts[i], formants[i] });
+            if (std::abs (offsets[i]) > 1e-3f || std::abs (vibs[i] - 1.0f) > 1e-3f || std::abs (drifts[i] - 1.0f) > 1e-3f || std::abs (formants[i]) > 1e-3f || std::abs (shifts[i]) > 1e-4f)
+                r.edits.push_back ({ analysis->notes[i].startSec, offsets[i], vibs[i], drifts[i], formants[i], shifts[i] });
         return r;
     }
 
@@ -119,7 +126,7 @@ struct EditState
     {
         const juce::SpinLock::ScopedLockType sl (lock);
         if (! base) return false;
-        const Params before { offsets, vibs, drifts, formants, splits, merges };
+        const Params before { offsets, vibs, drifts, formants, shifts, splits, merges };
         const size_t n = analysis->notes.size();
         splits.push_back (t);
         rebuildKeepingParams();
@@ -132,7 +139,7 @@ struct EditState
     {
         const juce::SpinLock::ScopedLockType sl (lock);
         if (! base) return false;
-        const Params before { offsets, vibs, drifts, formants, splits, merges };
+        const Params before { offsets, vibs, drifts, formants, shifts, splits, merges };
         const size_t n = analysis->notes.size();
         bool removed = false;
         for (size_t i = 0; i < splits.size(); ++i)     // ranh giới do người dùng tạo: chỉ cần bỏ điểm cắt
@@ -144,10 +151,16 @@ struct EditState
         return true;
     }
 
+    void setShift (size_t i, float v)
+    {
+        const juce::SpinLock::ScopedLockType sl (lock);
+        if (i < shifts.size()) shifts[i] = v;
+    }
+
     void pushUndo()
     {
         const juce::SpinLock::ScopedLockType sl (lock);
-        past.push_back ({ offsets, vibs, drifts, formants, splits, merges });
+        past.push_back ({ offsets, vibs, drifts, formants, shifts, splits, merges });
         if (past.size() > 100) past.erase (past.begin());
         future.clear();
     }
@@ -155,7 +168,7 @@ struct EditState
     {
         const juce::SpinLock::ScopedLockType sl (lock);
         if (past.empty()) return false;
-        future.push_back ({ offsets, vibs, drifts, formants, splits, merges });
+        future.push_back ({ offsets, vibs, drifts, formants, shifts, splits, merges });
         restore (past.back()); past.pop_back();
         return true;
     }
@@ -163,7 +176,7 @@ struct EditState
     {
         const juce::SpinLock::ScopedLockType sl (lock);
         if (future.empty()) return false;
-        past.push_back ({ offsets, vibs, drifts, formants, splits, merges });
+        past.push_back ({ offsets, vibs, drifts, formants, shifts, splits, merges });
         restore (future.back()); future.pop_back();
         return true;
     }
@@ -185,14 +198,15 @@ private:
         vibs    = NoteSegmenter::remap (analysis->notes, eff->notes, vibs, 1.0f);
         drifts  = NoteSegmenter::remap (analysis->notes, eff->notes, drifts, 1.0f);
         formants = NoteSegmenter::remap (analysis->notes, eff->notes, formants, 0.0f);
+        shifts.assign (eff->notes.size(), 0.0f);      // tách/gộp note đặt lại timing (ranh giới đã đổi)
         analysis = eff;
     }
     void restore (const Params& p)
     {
-        offsets = p.offsets; vibs = p.vibs; drifts = p.drifts; formants = p.formants; splits = p.splits; merges = p.merges;
+        offsets = p.offsets; vibs = p.vibs; drifts = p.drifts; formants = p.formants; shifts = p.shifts; splits = p.splits; merges = p.merges;
         analysis = makeEffective();
         offsets.resize (analysis->notes.size(), 0.0f); vibs.resize (analysis->notes.size(), 1.0f);
-        drifts.resize (analysis->notes.size(), 1.0f); formants.resize (analysis->notes.size(), 0.0f);
+        drifts.resize (analysis->notes.size(), 1.0f); formants.resize (analysis->notes.size(), 0.0f); shifts.resize (analysis->notes.size(), 0.0f);
     }
 };
 
@@ -212,7 +226,7 @@ public:
             state->original = other.original;   state->rendered = other.rendered;
             state->base     = other.base;       state->analysis = other.analysis;
             state->splits   = other.splits;     state->merges   = other.merges;
-            state->offsets  = other.offsets;    state->vibs     = other.vibs;       state->drifts   = other.drifts;     state->formants = other.formants;
+            state->offsets  = other.offsets;    state->vibs     = other.vibs;       state->drifts   = other.drifts;     state->formants = other.formants; state->shifts = other.shifts;
             state->pending  = other.pending;    state->hasPending = other.hasPending;
             state->analysisStarted = other.analysis != nullptr;
         }

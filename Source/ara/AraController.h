@@ -109,7 +109,7 @@ protected:
             for (double t : st.merges) if (! output.writeDouble (t)) return false;
             if (! output.writeInt64 ((juce::int64) st.edits.size())) return false;
             for (auto& e : st.edits)
-                if (! output.writeDouble (e.start) || ! output.writeFloat (e.off) || ! output.writeFloat (e.vib) || ! output.writeFloat (e.drift) || ! output.writeFloat (e.formant)) return false;
+                if (! output.writeDouble (e.start) || ! output.writeFloat (e.off) || ! output.writeFloat (e.vib) || ! output.writeFloat (e.drift) || ! output.writeFloat (e.formant) || ! output.writeFloat (e.shift)) return false;
         }
         return true;
     }
@@ -129,7 +129,7 @@ protected:
             for (juce::int64 k = 0; k < numEdits && ! input.failed(); ++k)
             {
                 SavedEdit e;
-                e.start = input.readDouble(); e.off = input.readFloat(); e.vib = input.readFloat(); e.drift = input.readFloat(); e.formant = input.readFloat();
+                e.start = input.readDouble(); e.off = input.readFloat(); e.vib = input.readFloat(); e.drift = input.readFloat(); e.formant = input.readFloat(); e.shift = input.readFloat();
                 st.edits.push_back (e);
             }
             if (auto* mod = filter->getAudioModificationToRestoreStateWithID<MeluadyneAudioModification> (id.getCharPointer()))
@@ -190,10 +190,10 @@ private:
                 if (st->setAnalysis (an)) st->applySaved (st->takePending());
 
                 auto snap = st->snapshot();
-                const bool any = Renderer::isEdited (snap.offsets, snap.vibs, snap.drifts, snap.formants);
+                const bool any = Renderer::isEdited (snap.offsets, snap.vibs, snap.drifts, snap.formants, snap.shifts);
                 if (any)
                 {
-                    auto r = std::make_shared<const AudioData> (Renderer::render (*data, *an, snap.offsets, snap.vibs, snap.drifts, snap.formants));
+                    auto r = std::make_shared<const AudioData> (Renderer::render (*data, *an, snap.offsets, snap.vibs, snap.drifts, snap.formants, snap.shifts));
                     const juce::SpinLock::ScopedLockType sl (st->lock); st->rendered = r;
                 }
                 st->uiRevision++;
@@ -221,11 +221,11 @@ private:
                 do
                 {
                     rev = st->editRevision.load();
-                    std::shared_ptr<const AudioData> orig; std::shared_ptr<const Analysis> an; std::vector<float> offs, vibs, drifts, fmts;
-                    { const juce::SpinLock::ScopedLockType sl (st->lock); orig = st->original; an = st->analysis; offs = st->offsets; vibs = st->vibs; drifts = st->drifts; fmts = st->formants; }
+                    std::shared_ptr<const AudioData> orig; std::shared_ptr<const Analysis> an; std::vector<float> offs, vibs, drifts, fmts, shfs;
+                    { const juce::SpinLock::ScopedLockType sl (st->lock); orig = st->original; an = st->analysis; offs = st->offsets; vibs = st->vibs; drifts = st->drifts; fmts = st->formants; shfs = st->shifts; }
                     if (! orig || ! an) break;
                     std::shared_ptr<const AudioData> r;
-                    if (Renderer::isEdited (offs, vibs, drifts, fmts)) r = std::make_shared<const AudioData> (Renderer::render (*orig, *an, offs, vibs, drifts, fmts));
+                    if (Renderer::isEdited (offs, vibs, drifts, fmts, shfs)) r = std::make_shared<const AudioData> (Renderer::render (*orig, *an, offs, vibs, drifts, fmts, shfs));
                     { const juce::SpinLock::ScopedLockType sl (st->lock); st->rendered = r; }
                     st->uiRevision++;
                 } while (rev != st->editRevision.load());

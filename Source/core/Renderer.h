@@ -3,6 +3,7 @@
 #include "PitchAnalyzer.h"
 #include "NoteSegmenter.h"
 #include "PsolaShifter.h"
+#include "TimeWarp.h"
 #include <memory>
 
 struct AudioData
@@ -48,7 +49,13 @@ public:
     // formants[i]: dịch formant (nửa cung) của note i, không đổi cao độ
     static bool isEdited (const std::vector<float>& offsets, const std::vector<float>& vibs,
                           const std::vector<float>& drifts, const std::vector<float>& formants)
+    { return isEdited (offsets, vibs, drifts, formants, std::vector<float> (offsets.size(), 0.0f)); }
+
+    // shifts[k]: dời ranh giới giữa note k và k+1 (giây)
+    static bool isEdited (const std::vector<float>& offsets, const std::vector<float>& vibs,
+                          const std::vector<float>& drifts, const std::vector<float>& formants, const std::vector<float>& shifts)
     {
+        for (float x : shifts) if (std::abs (x) > 1e-4f) return true;
         for (float f : formants) if (std::abs (f) > 1e-3f) return true;
         for (float o : offsets) if (std::abs (o) > 1e-3f) return true;
         for (float v : vibs)    if (std::abs (v - 1.0f) > 1e-3f) return true;
@@ -67,9 +74,16 @@ public:
     static AudioData render (const AudioData& orig, const Analysis& an,
                              const std::vector<float>& offsets, const std::vector<float>& vibs,
                              const std::vector<float>& drifts, const std::vector<float>& formants)
+    { return render (orig, an, offsets, vibs, drifts, formants, std::vector<float> (offsets.size(), 0.0f)); }
+
+    static AudioData render (const AudioData& orig, const Analysis& an,
+                             const std::vector<float>& offsets, const std::vector<float>& vibs,
+                             const std::vector<float>& drifts, const std::vector<float>& formants,
+                             const std::vector<float>& shifts)
     {
         AudioData out = orig;
-        const size_t N = std::min ({ an.notes.size(), offsets.size(), vibs.size(), drifts.size(), formants.size() });
+        const size_t N = std::min ({ an.notes.size(), offsets.size(), vibs.size(), drifts.size(), formants.size(), shifts.size() });
+        const TimeWarp warp = TimeWarp::build (an.notes, an.frames, shifts);
         size_t i = 0;
         while (i < N)
         {
@@ -77,7 +91,8 @@ public:
             while (j + 1 < N && contiguous (an, an.notes[j], an.notes[j + 1])) ++j;
             bool any = false;
             for (size_t k = i; k <= j; ++k) any = any || std::abs (offsets[k]) > 1e-3f || std::abs (vibs[k] - 1.0f) > 1e-3f || std::abs (drifts[k] - 1.0f) > 1e-3f || std::abs (formants[k]) > 1e-3f;
-            if (any) shiftCluster (orig, an, i, j, offsets, vibs, drifts, formants, out);
+            for (size_t k = i; k < j; ++k) any = any || std::abs (shifts[k]) > 1e-4f;
+            if (any) shiftCluster (orig, an, i, j, offsets, vibs, drifts, formants, warp, out);
             i = j + 1;
         }
         return out;
@@ -87,7 +102,7 @@ private:
     static bool contiguous (const Analysis& an, const Note& a, const Note& b) { return NoteSegmenter::contiguous (an.frames, a, b); }
 
     static void shiftCluster (const AudioData& orig, const Analysis& an, size_t first, size_t last,
-                              const std::vector<float>& off, const std::vector<float>& vib, const std::vector<float>& drift, const std::vector<float>& fmt, AudioData& out)
+                              const std::vector<float>& off, const std::vector<float>& vib, const std::vector<float>& drift, const std::vector<float>& fmt, const TimeWarp& warp, AudioData& out)
     {
         const double sr = orig.sr;
         const int N = orig.numSamples();
@@ -167,7 +182,10 @@ private:
         std::vector<float> mono ((size_t) n, 0.0f);
         for (auto& c : orig.ch) for (int i = 0; i < n; ++i) mono[(size_t) i] += c[(size_t) (s0 + i)] / (float) orig.ch.size();
 
-        auto grains = Psola::plan (mono.data(), n, periodAt, ratioAt, formantAt);
+        std::function<double (double)> warpAt;
+        if (! warp.empty())
+            warpAt = [&] (double t) { return warp.toSrc ((t + (double) s0) / sr) * sr - (double) s0; };   // mẫu đích -> mẫu nguồn
+        auto grains = Psola::plan (mono.data(), n, periodAt, ratioAt, formantAt, warpAt);
         if (grains.empty()) return;
 
         std::vector<float> y ((size_t) n);
